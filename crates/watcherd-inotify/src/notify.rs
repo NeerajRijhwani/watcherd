@@ -1,7 +1,9 @@
-use inotify::{Inotify, WatchDescriptor, WatchMask};
+use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use tracing;
+use watcherd_core::event::{self, EventKind, RawEvent};
 // const FILE_NAME: &str = "/home/neeraj/Projects/test/";
 
 pub struct InotifyWatcher {
@@ -54,9 +56,29 @@ impl InotifyWatcher {
                 .read_events_blocking(&mut buffer)
                 .map_err(|e| io::Error::new(e.kind(), format!("Error while reading events")))?;
 
-            for event in events {
-                tracing::info!("{:?}", event);
+            for ev in events {
+                let e = self.extract_event(&ev);
+                tracing::info!("{:?}", e);
             }
         }
+    }
+
+    fn extract_event(&self, e: &inotify::Event<&std::ffi::OsStr>) -> Option<Box<RawEvent>> {
+        let kind = if e.mask.contains(EventMask::CREATE) {
+            EventKind::Create
+        } else if e.mask.contains(EventMask::DELETE) {
+            EventKind::Delete
+        } else if e.mask.contains(EventMask::MODIFY) {
+            EventKind::Modify
+        } else {
+            EventKind::Other
+        };
+
+        let path = self.watches.get(&e.wd)?.join(e.name?);
+
+        let is_dir = e.mask.contains(EventMask::ISDIR);
+        let cookie = Some(e.cookie);
+
+        Some(event::init_raw_event(path, kind, cookie, is_dir))
     }
 }

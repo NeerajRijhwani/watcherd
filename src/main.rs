@@ -1,9 +1,13 @@
+use clap::{ArgAction, Parser};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
-
 use watcherd_inotify::notify::InotifyWatcher;
 
-const FILE_NAME: &str = "/home/neeraj/Projects/test/";
+#[derive(Debug, Parser)]
+struct Args {
+    #[arg(short, long, num_args = 1.. )]
+    path: Vec<String>,
+}
 
 fn main() {
     let filter =
@@ -22,7 +26,12 @@ fn main() {
 
 fn run() -> std::io::Result<()> {
     let mut watcher = InotifyWatcher::new()?;
-    watcher.add_dir(FILE_NAME)?;
+    let cli = Args::parse();
+
+    for path in &cli.path {
+        watcher.add_dir(path.as_str())?;
+    }
+
     watcher.read_events()?;
     Ok(())
 }
