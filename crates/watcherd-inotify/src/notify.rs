@@ -1,28 +1,21 @@
-use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
+use inotify::{EventMask, Inotify, StreamExt, WatchDescriptor, WatchMask, Watches};
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+
+use std::path::{Path, PathBuf};
 use tracing;
 use watcherd_core::event::{self, EventKind, RawEvent};
-// const FILE_NAME: &str = "/home/neeraj/Projects/test/";
 
-pub struct InotifyWatcher {
-    inotify: Inotify,
-    watches: HashMap<WatchDescriptor, PathBuf>,
+type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, PathBuf>>>;
+
+#[derive(Clone)]
+pub struct WatchHandler {
+    watches: Watches,
+    map: WatchMap,
 }
 
-impl InotifyWatcher {
-    pub fn new() -> io::Result<Box<Self>> {
-        let inotify = Inotify::init()?;
-
-        let watcher = Self {
-            inotify: inotify,
-            watches: HashMap::new(),
-        };
-
-        Ok(Box::new(watcher))
-    }
-
+impl WatchHandler {
     pub fn add_dir(&mut self, path: &str) -> io::Result<()> {
         let dir_path = PathBuf::from(path);
 
@@ -35,50 +28,105 @@ impl InotifyWatcher {
             ));
         }
 
-        // Returns A WatchDesciptor when a Path is added
+        // clones the watches of Arc i.e  holds a refernce to watcher since Arc is a smart pointer
+        let mut watches = self.watches.clone();
 
-        let wd = self.inotify.watches().add(
+        // Lock the Map for multiple threads to aceess it
+        let mut map = self.map.lock().unwrap();
+
+        // Insert the direcctory in watcher list
+        let wd = watches.add(
             path,
             WatchMask::MODIFY | WatchMask::CREATE | WatchMask::DELETE,
         )?;
+
         // insert the WatchDesciptor in the HashMap
-        self.watches.insert(wd, dir_path);
+        map.insert(wd, dir_path);
 
         Ok(())
     }
 
-    pub fn read_events(&mut self) -> io::Result<()> {
-        let mut buffer = [0; 1024];
+    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
 
-        loop {
-            let events = self
-                .inotify
-                .read_events_blocking(&mut buffer)
-                .map_err(|e| io::Error::new(e.kind(), format!("Error while reading events")))?;
-
-            for ev in events {
-                let e = self.extract_event(&ev);
-                tracing::info!("{:?}", e);
-            }
+        // check if path is a dir
+        if !path.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Path '{}' is not a valid directory", path.display()),
+            ));
         }
-    }
 
-    fn extract_event(&self, e: &inotify::Event<&std::ffi::OsStr>) -> Option<Box<RawEvent>> {
-        let kind = if e.mask.contains(EventMask::CREATE) {
-            EventKind::Create
-        } else if e.mask.contains(EventMask::DELETE) {
-            EventKind::Delete
-        } else if e.mask.contains(EventMask::MODIFY) {
-            EventKind::Modify
-        } else {
-            EventKind::Other
+        // lock the map for async operations
+        let mut map = self.map.lock().unwrap();
+
+        // find the watch descriptor of the given path by iterating map
+        let wd = map
+            .iter()
+            .find(|(_, p)| p.as_path() == path)
+            .map(|(wd, _)| wd.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "path is not watched"))?;
+
+        // remove the wd in map
+        map.remove(&wd);
+
+        // remove the wd in inptify watches
+        self.watches.clone().remove(wd);
+    }
+}
+
+pub struct InotifyWatcher {
+    inotify: Inotify,
+    map: WatchMap,
+}
+
+impl InotifyWatcher {
+    pub fn new() -> io::Result<(Self, WatchHandler)> {
+        let inotify = Inotify::init()?;
+        let map: WatchMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let watch_handle = WatchHandler {
+            watches: inotify.watches(),
+            map: Arc::clone(&map),
         };
 
-        let path = self.watches.get(&e.wd)?.join(e.name?);
+        let watcher = Self {
+            inotify: inotify,
+            map: map,
+        };
 
-        let is_dir = e.mask.contains(EventMask::ISDIR);
-        let cookie = Some(e.cookie);
-
-        Some(event::init_raw_event(path, kind, cookie, is_dir))
+        Ok((watcher, watch_handle))
     }
+
+    pub async fn read_events(self, tx: mpsc::Sender<Box<RawEvent>>) -> io::Result<()> {
+        let mut buffer = [0; 1024];
+        let mut stream = self.inotify.into_event_stream(&mut buffer)?;
+
+        while let Some(ev) = stream.next().await {
+            let ev = ev?;
+        }
+
+        Ok(())
+    }
+}
+
+fn extract_event(
+    watches: &HashMap<WatchDescriptor, PathBuf>,
+    e: &inotify::Event<&std::ffi::OsStr>,
+) -> Option<Box<RawEvent>> {
+    let kind = if e.mask.contains(EventMask::CREATE) {
+        EventKind::Create
+    } else if e.mask.contains(EventMask::DELETE) {
+        EventKind::Delete
+    } else if e.mask.contains(EventMask::MODIFY) {
+        EventKind::Modify
+    } else {
+        EventKind::Other
+    };
+
+    let path = watches.get(&e.wd)?.join(e.name.as_ref()?);
+    let is_dir = e.mask.contains(EventMask::ISDIR);
+    let cookie = Some(e.cookie);
+
+    Some(event::init_raw_event(path, kind, cookie, is_dir))
 }
