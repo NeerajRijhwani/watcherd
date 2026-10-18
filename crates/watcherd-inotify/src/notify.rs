@@ -1,9 +1,9 @@
 use inotify::{EventMask, Inotify, StreamExt, WatchDescriptor, WatchMask, Watches};
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex, mpsc};
-
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 use tracing;
 use watcherd_core::event::{self, EventKind, RawEvent};
 
@@ -71,7 +71,7 @@ impl WatchHandler {
         map.remove(&wd);
 
         // remove the wd in inptify watches
-        self.watches.clone().remove(wd);
+        self.watches.clone().remove(wd)
     }
 }
 
@@ -99,11 +99,34 @@ impl InotifyWatcher {
     }
 
     pub async fn read_events(self, tx: mpsc::Sender<Box<RawEvent>>) -> io::Result<()> {
+        let Self { inotify, map } = self;
+
         let mut buffer = [0; 1024];
-        let mut stream = self.inotify.into_event_stream(&mut buffer)?;
+        let mut stream = inotify.into_event_stream(&mut buffer)?;
 
         while let Some(ev) = stream.next().await {
             let ev = ev?;
+
+            if ev.mask.contains(EventMask::IGNORED) {
+                map.lock().unwrap().remove(&ev.wd);
+                continue;
+            }
+
+            if ev.mask.contains(EventMask::Q_OVERFLOW) {
+                tracing::warn!("Inotify Queue overflow !!!");
+                continue;
+            }
+
+            let raw = {
+                let map = map.lock().unwrap();
+                extract_event(&map, &ev)
+            };
+
+            if let Some(raw) = raw {
+                if tx.send(raw).await.is_err() {
+                    break; // receiver dropped, shut down
+                }
+            }
         }
 
         Ok(())
@@ -112,7 +135,7 @@ impl InotifyWatcher {
 
 fn extract_event(
     watches: &HashMap<WatchDescriptor, PathBuf>,
-    e: &inotify::Event<&std::ffi::OsStr>,
+    e: &inotify::Event<std::ffi::OsString>,
 ) -> Option<Box<RawEvent>> {
     let kind = if e.mask.contains(EventMask::CREATE) {
         EventKind::Create

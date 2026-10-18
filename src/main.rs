@@ -1,15 +1,22 @@
-use clap::{ArgAction, Parser};
-use tracing::{debug, error, info, warn};
-use tracing_subscriber::EnvFilter;
-use watcherd_inotify::notify::InotifyWatcher;
+use std::io;
 
+use clap::Parser;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::Receiver;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+use watcherd_core::event::RawEvent;
+use watcherd_inotify::notify::{InotifyWatcher, WatchHandler};
 #[derive(Debug, Parser)]
 struct Args {
     #[arg(short, long, num_args = 1.. )]
-    path: Vec<String>,
-}
+    add_dir: Vec<String>,
 
-fn main() {
+    #[arg(short,long, num_args=1..)]
+    remove_dir: Vec<String>,
+}
+#[tokio::main]
+async fn main() {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("watcherd=info"));
 
@@ -18,20 +25,51 @@ fn main() {
     info!("watcherd is starting");
     warn!("This is a warning");
 
-    if let Err(e) = run() {
-        tracing::error!(error = %e, "watcherd failed");
+    let (watcher, mut handler) = match InotifyWatcher::new() {
+        Ok((w, h)) => (w, h),
+        Err(e) => {
+            // handle error
+            tracing::error!("watcherd init failed {}", e);
+            return;
+        }
+    };
+    let args = Args::parse();
+
+    if let Err(e) = handle(args, &mut handler) {
+        tracing::error!(error = %e, "watcherd failed due to WatchHandler");
+        std::process::exit(1);
+    }
+
+    if let Err(e) = run(watcher).await {
+        tracing::error!(error = %e, "watcherd failed due to InotifyWatcher");
         std::process::exit(1);
     }
 }
 
-fn run() -> std::io::Result<()> {
-    let mut watcher = InotifyWatcher::new()?;
-    let cli = Args::parse();
+async fn run(watcher: InotifyWatcher) -> io::Result<()> {
+    let (tx, rx) = mpsc::channel(1024);
+    tokio::spawn(async move {
+        if let Err(e) = watcher.read_events(tx).await {
+            tracing::error!("watcher died: {e}");
+        }
+    });
+    event_channel(rx).await;
+    Ok(())
+}
 
-    for path in &cli.path {
-        watcher.add_dir(path.as_str())?;
+async fn event_channel(mut rx: Receiver<Box<RawEvent>>) {
+    while let Some(message) = rx.recv().await {
+        tracing::info!("Event Captured : {:?}", message)
+    }
+}
+
+fn handle(args: Args, handler: &mut WatchHandler) -> io::Result<()> {
+    for path in &args.add_dir {
+        handler.add_dir(path.as_str())?;
     }
 
-    watcher.read_events()?;
+    for path in args.remove_dir {
+        handler.remove_dir(&path)?;
+    }
     Ok(())
 }
