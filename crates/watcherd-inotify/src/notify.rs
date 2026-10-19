@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use tracing;
+use tokio_util::sync::CancellationToken;
+use tracing::error;
 use watcherd_core::event::{self, EventKind, RawEvent};
 
 type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, PathBuf>>>;
@@ -98,41 +99,69 @@ impl InotifyWatcher {
         Ok((watcher, watch_handle))
     }
 
-    pub async fn read_events(self, tx: mpsc::Sender<Box<RawEvent>>) -> io::Result<()> {
+    pub async fn read_events(
+        self,
+        tx: mpsc::Sender<Box<RawEvent>>,
+        token: CancellationToken,
+    ) -> io::Result<()> {
         let Self { inotify, map } = self;
 
         let mut buffer = [0; 1024];
         let mut stream = inotify.into_event_stream(&mut buffer)?;
 
-        while let Some(ev) = stream.next().await {
-            let ev = ev?;
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => {
+                    tracing::info!("Event producer shutting down");
+                    break;
+                }
 
-            if ev.mask.contains(EventMask::IGNORED) {
-                map.lock().unwrap().remove(&ev.wd);
-                continue;
-            }
+                ev = stream.next() => {
+                    match ev {
+                        Some(Ok(ev)) => {
+                            if ev.mask.contains(EventMask::IGNORED) {
+                                map.lock().unwrap().remove(&ev.wd);
+                                continue;
+                            }
 
-            if ev.mask.contains(EventMask::Q_OVERFLOW) {
-                tracing::warn!("Inotify Queue overflow !!!");
-                continue;
-            }
+                            if ev.mask.contains(EventMask::Q_OVERFLOW) {
+                                tracing::warn!("Inotify queue overflow!");
+                                continue;
+                            }
 
-            let raw = {
-                let map = map.lock().unwrap();
-                extract_event(&map, &ev)
-            };
+                            let raw = {
+                                let map = map.lock().unwrap();
+                                extract_event(&map, &ev)
+                            };
 
-            if let Some(raw) = raw {
-                if tx.send(raw).await.is_err() {
-                    break; // receiver dropped, shut down
+                            if let Some(raw) = raw {
+                                tokio::select! {
+                                    _ = token.cancelled() => {
+                                        tracing::info!("Event producer shutting down");
+                                        break;
+                                    }
+
+                                    result = tx.send(raw) => {
+                                        if result.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Some(Err(e)) => {
+                            error!(error = %e, "Stream error");
+                            return Err(e);
+                        }
+                        None => break,
+                    }
                 }
             }
         }
-
         Ok(())
     }
 }
-
 fn extract_event(
     watches: &HashMap<WatchDescriptor, PathBuf>,
     e: &inotify::Event<std::ffi::OsString>,
