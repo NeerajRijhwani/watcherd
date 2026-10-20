@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::error;
+use tracing::{error, info};
 use watcherd_core::event::{self, EventKind, RawEvent};
+
+use crate::recursive::walk_dir;
 
 type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, PathBuf>>>;
 
@@ -28,22 +30,23 @@ impl WatchHandler {
                 format!("Path '{}' is not a valid directory", path),
             ));
         }
-
+        let ls = walk_dir(path)?;
         // clones the watches of Arc i.e  holds a refernce to watcher since Arc is a smart pointer
         let mut watches = self.watches.clone();
 
         // Lock the Map for multiple threads to aceess it
         let mut map = self.map.lock().unwrap();
+        for dir in ls {
+            info!("Path Added:{}", dir.display());
+            let wd = watches.add(
+                &dir,
+                WatchMask::MODIFY | WatchMask::CREATE | WatchMask::DELETE,
+            )?;
 
-        // Insert the direcctory in watcher list
-        let wd = watches.add(
-            path,
-            WatchMask::MODIFY | WatchMask::CREATE | WatchMask::DELETE,
-        )?;
-
-        // insert the WatchDesciptor in the HashMap
-        map.insert(wd, dir_path);
-
+            // insert the WatchDesciptor in the HashMap
+            map.insert(wd, dir);
+            // Insert the direcctory in watcher list
+        }
         Ok(())
     }
 
@@ -108,7 +111,7 @@ impl InotifyWatcher {
 
         let mut buffer = [0; 1024];
         let mut stream = inotify.into_event_stream(&mut buffer)?;
-
+        info!("About to read events");
         loop {
             tokio::select! {
                 _ = token.cancelled() => {
@@ -117,6 +120,7 @@ impl InotifyWatcher {
                 }
 
                 ev = stream.next() => {
+                info!("Events received");
                     match ev {
                         Some(Ok(ev)) => {
                             if ev.mask.contains(EventMask::IGNORED) {
@@ -135,12 +139,13 @@ impl InotifyWatcher {
                             };
 
                             if let Some(raw) = raw {
+                              info!("Processing event");
+
                                 tokio::select! {
                                     _ = token.cancelled() => {
                                         tracing::info!("Event producer shutting down");
                                         break;
                                     }
-
                                     result = tx.send(raw) => {
                                         if result.is_err() {
                                             break;
