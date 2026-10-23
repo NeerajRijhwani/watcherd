@@ -1,6 +1,7 @@
 use inotify::{EventMask, Inotify, StreamExt, WatchDescriptor, WatchMask, Watches};
 use std::collections::HashMap;
 use std::io;
+use std::io::ErrorKind::NotFound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -10,15 +11,34 @@ use watcherd_core::event::{self, EventKind, RawEvent};
 
 use crate::recursive::walk_dir;
 
-type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, PathBuf>>>;
+#[derive(Debug)]
+pub struct WatchEntry {
+    path: PathBuf,
+    ref_count: usize,
+}
 
-#[derive(Clone)]
+impl WatchEntry {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path: path,
+            ref_count: 0,
+        }
+    }
+}
+
+type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, WatchEntry>>>;
+
+// #[derive(Clone)]
 pub struct WatchHandler {
     watches: Watches,
-    map: WatchMap,
+    map_wd: WatchMap,
+    map_path: Mutex<HashMap<PathBuf, WatchDescriptor>>,
 }
 
 impl WatchHandler {
+    // !TODO : handle moved cases especially make sure the ref_count satys consistent with the move
+    // we can updtae the watch but need to handle ref_count
+
     pub fn add_dir(&mut self, path: &str) -> io::Result<()> {
         let dir_path = PathBuf::from(path);
 
@@ -35,17 +55,28 @@ impl WatchHandler {
         let mut watches = self.watches.clone();
 
         // Lock the Map for multiple threads to aceess it
-        let mut map = self.map.lock().unwrap();
+        let mut map_wd = self.map_wd.lock().unwrap();
+        let map_path = self.map_path.lock().unwrap();
         for dir in ls {
-            info!("Path Added:{}", dir.display());
-            let wd = watches.add(
-                &dir,
-                WatchMask::MODIFY | WatchMask::CREATE | WatchMask::DELETE,
-            )?;
-
-            // insert the WatchDesciptor in the HashMap
-            map.insert(wd, dir);
-            // Insert the direcctory in watcher list
+            // info!("Path Added:{}", dir.display());
+            if map_path.contains_key(&dir) {
+                let wd = map_path
+                    .get(&dir)
+                    .ok_or_else(|| io::Error::new(NotFound, "path not found"))?
+                    .clone();
+                map_wd.entry(wd).and_modify(|e| {
+                    e.ref_count += 1;
+                });
+            } else {
+                // insert the WatchDesciptor in the HashMap
+                let wd = watches.add(
+                    &dir,
+                    WatchMask::MODIFY | WatchMask::CREATE | WatchMask::DELETE,
+                )?;
+                let entry = WatchEntry::new(dir);
+                // Insert the direcctory in watcher list
+                map_wd.insert(wd, entry);
+            }
         }
         Ok(())
     }
@@ -62,20 +93,38 @@ impl WatchHandler {
         }
 
         // lock the map for async operations
-        let mut map = self.map.lock().unwrap();
+        let mut map_wd = self.map_wd.lock().unwrap();
+        let mut map_path = self.map_path.lock().unwrap();
 
-        // find the watch descriptor of the given path by iterating map
-        let wd = map
-            .iter()
-            .find(|(_, p)| p.as_path() == path)
-            .map(|(wd, _)| wd.clone())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "path is not watched"))?;
+        let wd = map_path
+            .get(path)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No watch registered for '{}'", path.display()),
+                )
+            })?
+            .clone();
 
-        // remove the wd in map
-        map.remove(&wd);
+        let entry = map_wd.get_mut(&wd).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("No watch descriptor found for '{}'", path.display()),
+            )
+        })?;
 
-        // remove the wd in inptify watches
-        self.watches.clone().remove(wd)
+        if entry.ref_count > 1 {
+            entry.ref_count -= 1;
+            return Ok(());
+        }
+
+        // Last reference: remove the kernel watch.
+        self.watches.clone().remove(wd.clone())?;
+
+        // Remove both indexes only after kernel removal succeeds.
+        map_wd.remove(&wd);
+        map_path.remove(path);
+        Ok(())
     }
 }
 
@@ -91,7 +140,8 @@ impl InotifyWatcher {
 
         let watch_handle = WatchHandler {
             watches: inotify.watches(),
-            map: Arc::clone(&map),
+            map_wd: Arc::clone(&map),
+            map_path: Mutex::new(HashMap::new()),
         };
 
         let watcher = Self {
@@ -168,7 +218,7 @@ impl InotifyWatcher {
     }
 }
 fn extract_event(
-    watches: &HashMap<WatchDescriptor, PathBuf>,
+    watches: &HashMap<WatchDescriptor, WatchEntry>,
     e: &inotify::Event<std::ffi::OsString>,
 ) -> Option<Box<RawEvent>> {
     let kind = if e.mask.contains(EventMask::CREATE) {
@@ -180,8 +230,8 @@ fn extract_event(
     } else {
         EventKind::Other
     };
-
-    let path = watches.get(&e.wd)?.join(e.name.as_ref()?);
+    let entry = watches.get(&e.wd)?;
+    let path = entry.path.join(e.name.as_ref()?);
     let is_dir = e.mask.contains(EventMask::ISDIR);
     let cookie = Some(e.cookie);
 

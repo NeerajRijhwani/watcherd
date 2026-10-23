@@ -1,6 +1,8 @@
 use std::fs::read_dir;
 use std::path::Path;
 use std::{io, path::PathBuf};
+
+//walikng a directory to store all the sub dirs in a vector
 pub fn walk_dir(path: &str) -> io::Result<Vec<PathBuf>> {
     let dir_path = PathBuf::from(path);
 
@@ -16,6 +18,7 @@ pub fn walk_dir(path: &str) -> io::Result<Vec<PathBuf>> {
     Ok(ls)
 }
 
+// recursively find dirs
 pub fn recur_dir(dir: impl AsRef<Path>, list: &mut Vec<PathBuf>) -> io::Result<()> {
     let dir = dir.as_ref();
     list.push(dir.to_path_buf());
