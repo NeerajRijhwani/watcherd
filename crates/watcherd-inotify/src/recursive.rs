@@ -1,7 +1,7 @@
 use std::fs::read_dir;
 use std::path::Path;
 use std::{io, path::PathBuf};
-
+use watcherd_core;
 //walikng a directory to store all the sub dirs in a vector
 pub fn walk_dir(path: &str) -> io::Result<Vec<PathBuf>> {
     let dir_path = PathBuf::from(path);
@@ -12,7 +12,7 @@ pub fn walk_dir(path: &str) -> io::Result<Vec<PathBuf>> {
             format!("Path '{}' is not a valid directory", path),
         ));
     }
-
+    watcherd_core::ignore_files(dir_path.clone());
     let mut ls: Vec<PathBuf> = Vec::new();
     recur_dir(dir_path, &mut ls)?;
     Ok(ls)
