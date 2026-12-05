@@ -8,8 +8,13 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use watcherd_core::event::{self, EventKind, RawEvent};
+use watcherd_core::ignore::IgnoreMatcher;
 
 use crate::recursive::walk_dir;
+
+type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, WatchEntry>>>;
+type WatchPath = Mutex<HashMap<PathBuf, WatchDescriptor>>;
+type Globs = Mutex<HashMap<PathBuf, IgnoreMatcher>>;
 
 #[derive(Debug)]
 pub struct WatchEntry {
@@ -26,19 +31,26 @@ impl WatchEntry {
     }
 }
 
-type WatchMap = Arc<Mutex<HashMap<WatchDescriptor, WatchEntry>>>;
-
 // #[derive(Clone)]
 pub struct WatchHandler {
     watches: Watches,
     map_wd: WatchMap,
-    map_path: Mutex<HashMap<PathBuf, WatchDescriptor>>,
+    map_path: WatchPath,
+    globs: Globs,
 }
 
 impl WatchHandler {
     // !TODO : handle moved cases especially make sure the ref_count satys consistent with the move
     // we can updtae the watch but need to handle ref_count
-
+    fn update_glob(&mut self, path: PathBuf) -> io::Result<()> {
+        let mut matcher = IgnoreMatcher::new();
+        matcher.parse_ignore(&path)?;
+        {
+            let mut globs = self.globs.lock().unwrap();
+            globs.insert(path, matcher);
+        }
+        Ok(())
+    }
     pub fn add_dir(&mut self, path: &str) -> io::Result<()> {
         let dir_path = PathBuf::from(path);
 
@@ -50,6 +62,7 @@ impl WatchHandler {
                 format!("Path '{}' is not a valid directory", path),
             ));
         }
+        self.update_glob(dir_path.clone())?;
         let ls = walk_dir(path)?;
         // clones the watches of Arc i.e  holds a refernce to watcher since Arc is a smart pointer
         let mut watches = self.watches.clone();
@@ -57,8 +70,14 @@ impl WatchHandler {
         // Lock the Map for multiple threads to aceess it
         let mut map_wd = self.map_wd.lock().unwrap();
         let map_path = self.map_path.lock().unwrap();
+        let globs = self.globs.lock().unwrap();
+        let glob = globs.get(&dir_path).unwrap();
+
         for dir in ls {
-            // info!("Path Added:{}", dir.display());
+            info!("Added dir : {}", dir.display());
+            if glob.exists(&dir) {
+                continue;
+            }
             if map_path.contains_key(&dir) {
                 let wd = map_path
                     .get(&dir)
@@ -142,6 +161,7 @@ impl InotifyWatcher {
             watches: inotify.watches(),
             map_wd: Arc::clone(&map),
             map_path: Mutex::new(HashMap::new()),
+            globs: Mutex::new(HashMap::new()),
         };
 
         let watcher = Self {

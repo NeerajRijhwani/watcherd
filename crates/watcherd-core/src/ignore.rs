@@ -1,59 +1,58 @@
-use globset::GlobSet;
+use globset::{Error, Glob, GlobSet, GlobSetBuilder};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
-#[derive(Debug)]
-pub struct IgnoreRule {
-    pub pattern: String,
-
-    // Whether the pattern ends with /
-    pub directory_only: bool,
-
-    // Whether the pattern starts with /
-    pub anchored: bool,
-
-    // Whether the pattern contains /
-    pub has_slash: bool,
-
-    // Directory containing the ignore file
-    pub base_dir: PathBuf,
-}
-
 pub struct IgnoreMatcher {
-    pub matcher: GlobSet,
+    matcher: GlobSet,
 }
 
-pub struct IgnoreFile {
-    // Location of .gitignore or .ignore
-    pub path: PathBuf,
-
-    // Directory relative to which its rules apply
-    pub base_dir: PathBuf,
-}
-
-pub fn parse_ignore(base_dir: PathBuf, path: PathBuf) -> io::Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-
-    for line in reader.lines() {
-        let line = line?;
-        let directory_only = line.ends_with('/');
-
-        let anchored = line.starts_with('/');
-
-        let has_slash = line.contains('/');
-
-        let rule = IgnoreRule {
-            pattern: line,
-            directory_only,
-            anchored,
-            has_slash,
-            base_dir: base_dir.clone(),
-        };
-
-        info!("pattern ignored {:?}", rule);
+impl IgnoreMatcher {
+    pub fn new() -> Self {
+        Self {
+            matcher: GlobSetBuilder::new().build().unwrap(),
+        }
     }
-    Ok(())
+
+    fn commit(&mut self, builder: &mut GlobSetBuilder) -> io::Result<()> {
+        self.matcher = builder
+            .build()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        Ok(())
+    }
+    fn add_glob(&mut self, pat: &str, builder: &mut GlobSetBuilder) -> io::Result<()> {
+        let glob = Glob::new(pat);
+        let g = glob.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        builder.add(g);
+        Ok(())
+    }
+
+    pub fn parse_ignore(&mut self, path: &PathBuf) -> io::Result<()> {
+        let ignore_path = path.join(".watcherdignore");
+        let file = File::open(ignore_path)?;
+        let reader = BufReader::new(file);
+        let mut builder = GlobSetBuilder::new();
+        info!("ignored dirs : ");
+        for line in reader.lines() {
+            let line = line?;
+            let ignore_path = path.join(line);
+            let final_path = match ignore_path.to_str() {
+                Some(s) => s,
+                None => continue,
+            };
+            info!("dir : {}", final_path);
+            self.add_ignore_rule(final_path, &mut builder)?;
+        }
+        self.commit(&mut builder)
+    }
+
+    pub fn add_ignore_rule(&mut self, line: &str, builder: &mut GlobSetBuilder) -> io::Result<()> {
+        self.add_glob(line, builder)?;
+        Ok(())
+    }
+
+    pub fn exists<P: AsRef<Path>>(&self, path: &P) -> bool {
+        self.matcher.is_match(path)
+    }
 }
